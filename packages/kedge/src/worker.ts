@@ -22,7 +22,6 @@ interface Slot {
 }
 
 const IDLE_MS = 30_000
-const WARMUP_REQUESTS = 48
 const BATCH = 8
 
 /**
@@ -130,17 +129,23 @@ function runWorker(port: MessagePort, { origin, healthPath, ready, index }: Work
   const h2 = process.getBuiltinModule?.('node:http2') as typeof import('node:http2')
   const reply = batch<WireReply>(replies => port.postMessage(replies), setImmediate)
 
-  port.on('message', (requests: WireRequest[]) => {
+  // Node writes to the socket only between event loop turns, but delivers all waiting messages
+  // in one. Send a group per turn, or the first request of a burst waits for the last.
+  const queue: WireRequest[][] = []
+  const sendGroup = () => {
+    const requests = queue.shift()!
+    if (queue.length) setImmediate(sendGroup)
     for (const [id, ...request] of requests) {
       requestHttp2(h2, origin, ...request).then(res => reply([id, res]), error => reply([id, null, error]))
     }
+  }
+  port.on('message', (requests: WireRequest[]) => {
+    if (queue.push(requests) === 1) setImmediate(sendGroup)
   })
 
   for (const session of preconnect(h2, origin, healthPath)) {
     session.once('connect', () => {
-      if (session.alpnProtocol !== 'h2' || Atomics.exchange(ready, index, 1)) return
-      // A new thread runs slowly at first, so warm it up before the first real burst.
-      for (let i = 0; i < WARMUP_REQUESTS; i++) requestHttp2(h2, origin, healthPath, 'GET', '').catch(() => {})
+      if (session.alpnProtocol === 'h2') Atomics.store(ready, index, 1)
     })
   }
 }
